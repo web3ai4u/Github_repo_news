@@ -1,0 +1,12 @@
+.env
+*.key
+*.pem
+*.db
+*.sqlite3
+*.db-wal
+*.db-shm
+data/
+venv/
+__pycache__/
+*.pyc
+logs/

@@ -1,0 +1,18 @@
+[Unit]
+Description=GitHub weekly digest Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__APP_USER__
+WorkingDirectory=__APP_DIR__
+ExecStart=__APP_DIR__/venv/bin/python -m src.main listen
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=__APP_DIR__
+# Секреты хранятся в .env (права 600), в этот файл они не вносятся
+
+[Install]
+WantedBy=multi-user.target
