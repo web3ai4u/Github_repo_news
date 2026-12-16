@@ -1,18 +1,6 @@
-# Деплой github-weekly-digest по шагам (формат OPER.FILE)
+# Деплой GitHub popularity bot на Ubuntu/Debian
 
-Работаем по одному проверяемому шагу. После каждого шага присылайте отчёт:
-
-```text
-[Шаг N]
-Статус: OK / ERROR / ADAPT
-Команда:
-Вывод:
-Что изменялось вручную:
-```
-
-При ошибке присылайте полный вывод без сокращений — не перехожу к следующему шагу, пока проверка текущего не пройдена. Токены и ключи **не присылайте в чат** — только факт «значение получено».
-
-Подразумевается: JuiceSSH на Android, VPS с Ubuntu/Debian, ваш обычный пользователь с sudo.
+Код хранится в `web3ai4u/Github_repo_news`. Сначала дождитесь, пока PR с изменениями будет влит в `main`, затем выполняйте шаги на VPS. Не отправляйте токены и ключи в чат.
 
 ---
 
@@ -63,59 +51,30 @@ https://api.telegram.org/bot<ВАШ_ТОКЕН_БОТА>/getUpdates
 
 ---
 
-## Шаг 2. Репозиторий с кодом на GitHub
+## Шаг 2. Скачать код на VPS
 
-### Цель шага
-Код проекта доступен для `git clone` с VPS.
+Код этого бота находится в `web3ai4u/Github_repo_news`. Сначала дождитесь, пока изменения будут влиты в `main`. От root выполните:
 
-### Файлы
-| Путь | Действие | Назначение |
-|---|---|---|
-| `github-weekly-digest/` (весь проект из архива) | загрузить | исходный код и конфигурация |
+```bash
+apt update
+apt install -y git python3 python3-venv
+adduser --system --group --home /home/github-digest github-digest
+runuser -u github-digest -- git clone \
+  https://github.com/web3ai4u/Github_repo_news.git \
+  /home/github-digest/github-weekly-digest
+```
 
-### Команды (веб-интерфейс GitHub, с телефона тоже работает)
+Если пользователь `github-digest` уже существует, пропустите `adduser`. Бот запускается под этим отдельным пользователем, а не от `root`.
 
-1. github.com → **New repository** → имя `github-weekly-digest` → **Private** → Create (без README).
-2. **Add file → Upload files** → перетащите содержимое распакованного архива так, чтобы структура сохранилась: `src/`, `deploy/`, `scripts/`, `tests/`, `README.md`, `DEPLOY.md`, `requirements.txt`, `.env.example`, `.gitignore`.
-3. Commit changes.
+Проверьте содержимое:
 
-### Проверка
-В веб-интерфейсе репозитория открываются `src/main.py` и `deploy/github-digest.service.template`.
-
-### Ожидаемый результат
-Репозиторий создан, файлы лежат с сохранённой структурой каталогов.
+```bash
+ls /home/github-digest/github-weekly-digest/src
+```
 
 ---
 
-## Шаг 3. Код на VPS
-
-### Цель шага
-Каталог `$HOME/github-weekly-digest` с кодом на VPS.
-
-### Файлы
-| Путь | Действие | Назначение |
-|---|---|---|
-| `$HOME/github-weekly-digest/` | создать (clone) | рабочая копия проекта |
-
-### Команды
-
-```bash
-GH_USER=ваш_логин_на_github
-git clone https://github.com/$GH_USER/github-weekly-digest.git $HOME/github-weekly-digest
-```
-
-### Проверка
-
-```bash
-ls $HOME/github-weekly-digest/src
-```
-
-### Ожидаемый результат
-Список: `__init__.py  config.py  digest.py  github_client.py  llm_client.py  main.py  scheduler.py  storage.py  telegram_client.py`
-
----
-
-## Шаг 4. Python-окружение
+## Шаг 3. Python-окружение
 
 ### Цель шага
 venv с зависимостями.
@@ -123,30 +82,25 @@ venv с зависимостями.
 ### Файлы
 | Путь | Действие | Назначение |
 |---|---|---|
-| `$HOME/github-weekly-digest/venv/` | создать | изолированное окружение Python |
+| `/home/github-digest/github-weekly-digest/venv/` | создать | изолированное окружение Python |
 
 ### Команды
 
 ```bash
-cd $HOME/github-weekly-digest
-python3 --version
-python3 -m venv venv
-venv/bin/pip install --upgrade pip
-venv/bin/pip install -r requirements.txt
+APP=/home/github-digest/github-weekly-digest
+runuser -u github-digest -- python3 -m venv "$APP/venv"
+runuser -u github-digest -- "$APP/venv/bin/pip" install --upgrade pip
+runuser -u github-digest -- "$APP/venv/bin/pip" install -r "$APP/requirements.txt"
 ```
 
-Если команда `python3 -m venv venv` падает (нет модуля venv) — это изменение системы, требуется ваше подтверждение:
-
-```bash
-sudo apt update && sudo apt install -y python3-venv
-```
+Пакет `python3-venv` устанавливается на шаге 2.
 
 Нужен Python 3.10+ (на Ubuntu 22.04/24.04 — штатный).
 
 ### Проверка
 
 ```bash
-venv/bin/python -c "import requests, dotenv; print('deps OK')"
+/home/github-digest/github-weekly-digest/venv/bin/python -c "import requests, dotenv; print('deps OK')"
 ```
 
 ### Ожидаемый результат
@@ -156,7 +110,7 @@ deps OK
 
 ---
 
-## Шаг 5. Файл .env с секретами
+## Шаг 4. Файл .env с секретами
 
 ### Цель шага
 Рабочая конфигурация с правами 600.
@@ -164,15 +118,16 @@ deps OK
 ### Файлы
 | Путь | Действие | Назначение |
 |---|---|---|
-| `$HOME/github-weekly-digest/.env` | создать | секреты и настройки (в Git не попадает) |
+| `/home/github-digest/github-weekly-digest/.env` | создать | секреты и настройки (в Git не попадает) |
 
 ### Команды
 
 ```bash
-cd $HOME/github-weekly-digest
-cp .env.example .env
-chmod 600 .env
-nano .env
+APP=/home/github-digest/github-weekly-digest
+cp "$APP/.env.example" "$APP/.env"
+nano "$APP/.env"
+chown github-digest:github-digest "$APP/.env"
+chmod 600 "$APP/.env"
 ```
 
 В nano заполните только эти строки (значения из шага 1):
@@ -185,14 +140,14 @@ GITHUB_TOKEN=ghp_...
 OPENROUTER_API_KEY=sk-or-...
 ```
 
-Остальные параметры оставьте как есть (`PUBLISH_ON_START=0` — первый выпуск придёт в ближайшее воскресенье 09:00 МСК).
+Остальные параметры оставьте как есть (`PUBLISH_ON_START=0` — публикация по ежедневному расписанию в 09:00 МСК).
 
 ### Проверка
 
 ```bash
-cd $HOME/github-weekly-digest
-venv/bin/python -m src.main status
-bash scripts/check.sh
+APP=/home/github-digest/github-weekly-digest
+runuser -u github-digest -- "$APP/venv/bin/python" -m src.main status
+runuser -u github-digest -- bash "$APP/scripts/check.sh"
 ```
 
 ### Ожидаемый результат
@@ -200,7 +155,7 @@ bash scripts/check.sh
 
 ---
 
-## Шаг 6. Первый срез и тестовая отправка в личку
+## Шаг 5. Первый срез и тестовая отправка в личку
 
 ### Цель шага
 Убедиться, что сбор данных и доставка работают, до подключения автопостинга.
@@ -208,55 +163,51 @@ bash scripts/check.sh
 ### Файлы
 | Путь | Действие | Назначение |
 |---|---|---|
-| `$HOME/github-weekly-digest/data/bot.db` | создать (автоматически) | база: срезы, отправленное, состояние |
+| `/home/github-digest/github-weekly-digest/data/bot.db` | создать (автоматически) | база: срезы, отправленное, состояние |
 
 ### Команды
 
 ```bash
-cd $HOME/github-weekly-digest
-venv/bin/python -m src.main snapshot
-venv/bin/python -m src.main test
+APP=/home/github-digest/github-weekly-digest
+runuser -u github-digest -- "$APP/venv/bin/python" -m src.main snapshot
+runuser -u github-digest -- "$APP/venv/bin/python" -m src.main test
 ```
 
 Вторая команда работает 1–3 минуты (сбор релизов и комментарии LLM).
 
 ### Проверка
-Смотрите Telegram: бот должен прислать вам в личку два сообщения `[ТЕСТ] Практический топ-10 ...` и `[ТЕСТ] Топ-10 ... по скачиваниям ...`.
+Первый `snapshot` создаёт исходную точку. Пока не накопится второй срез через сутки, тестовый топ будет пустым; повторите `/test` на следующий день.
 
 ### Ожидаемый результат
 ```text
 OK: срез сохранён, репозиториев: <N>          # N обычно 300-1000
-Готово.
-Практический топ: 10 репозиториев.
-Топ по скачиваниям: 10 репозиториев.
-Получателей: 1.
+Топ за последние 24 часа пока не собран.      # первый день, ещё нет базового среза
 ```
 Если ключ OpenRouter не вписан — тексты будут шаблонными, это нормально для проверки. В группы ничего не уходит.
 
 ---
 
-## Шаг 7. Сервис systemd (автозапуск и расписание)
+## Шаг 6. Сервис systemd (автозапуск и расписание)
 
 ### Цель шага
-Демон работает постоянно: команды бота + срезы ежедневно в 04:00 + выпуск по вс 09:00 МСК.
+Демон работает постоянно: команды бота + срезы и выпуск ежедневно в 09:00 МСК.
 
 ### Файлы
 | Путь | Действие | Назначение |
 |---|---|---|
 | `/etc/systemd/system/github-digest.service` | создать | автозапуск демона |
-| `$HOME/github-weekly-digest/deploy/github-digest.service.template` | источник | шаблон юнита |
+| `/home/github-digest/github-weekly-digest/deploy/github-digest.service.template` | источник | шаблон юнита |
 
 ### Команды
 
-Действия с `sudo` меняют систему — по регламенту требую вашего подтверждения:
-
 ```bash
-cd $HOME/github-weekly-digest
-sed "s|__APP_DIR__|$HOME/github-weekly-digest|; s|__APP_USER__|$USER|" deploy/github-digest.service.template > /tmp/github-digest.service
+APP=/home/github-digest/github-weekly-digest
+sed "s|__APP_DIR__|$APP|; s|__APP_USER__|github-digest|" \
+  "$APP/deploy/github-digest.service.template" > /tmp/github-digest.service
 cat /tmp/github-digest.service
-sudo cp /tmp/github-digest.service /etc/systemd/system/github-digest.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now github-digest
+cp /tmp/github-digest.service /etc/systemd/system/github-digest.service
+systemctl daemon-reload
+systemctl enable --now github-digest
 ```
 
 ### Проверка
@@ -269,38 +220,53 @@ journalctl -u github-digest -n 10 --no-pager
 И в Telegram: `/status`, затем `/test`.
 
 ### Ожидаемый результат
-`Active: active (running)`; в журнале строка `Демон запущен: выпуск по вс 09:00 МСК, срезы ежедневно в 04:00 МСК`; `/status` показывает расписание.
+`Active: active (running)`; в журнале строка `Демон запущен: ежедневный выпуск в 09:00 МСК, срезы ежедневно в 09:00 МСК`; `/status` показывает расписание.
 
 ---
 
-## Шаг 8. Контроль первого еженедельного выпуска и откат
+## Шаг 7. Контроль первого ежедневного выпуска и откат
 
 ### Цель шага
 Подтвердить плановую публикацию и знать способ отката.
 
-### Проверка (в ближайшее воскресенье после 09:00 МСК)
+### Проверка (на следующий день после 09:00 МСК)
 
 ```bash
 journalctl -u github-digest --since today --no-pager
 ```
 
-Оба поста приходят во все группы из `TELEGRAM_CHAT_IDS`.
+Топ приходит во все группы из `TELEGRAM_CHAT_IDS`.
 
-### Первый выпуск, если не хотите ждать воскресенья
+### Первый выпуск, если не хотите ждать следующего слота
 - в Telegram боту: `/run` — немедленный полный выпуск в группы;
-- либо в `.env` поставить `PUBLISH_ON_START=1` и `sudo systemctl restart github-digest`.
+- либо в `.env` поставить `PUBLISH_ON_START=1` и выполнить `systemctl restart github-digest`.
 
 ### Откат
 ```bash
-sudo systemctl disable --now github-digest
+systemctl disable --now github-digest
 ```
 Сервис остановлен и не запускается при загрузке; `data/bot.db` сохраняется.
 
 ### Чеклист регламента
 - [x] Команды готовы для копирования, пути абсолютные
 - [x] Секреты только в `.env` (600), в Git/логах/чате их нет
-- [x] Команды бота — только от `ADMIN_CHAT_ID`
+- [x] Административные команды — только от `ADMIN_CHAT_ID`; `/top` доступна всем, но ограничена одним запросом в час
 - [x] Ошибки не скрываются: журнал `journalctl -u github-digest`
 - [x] Повторы сетевых запросов ограничены, таймауты заданы
 - [x] Откат описан: disable --now, данные остаются
-- [x] Публикация в группы согласована (режим «Автопост» выбран вами), ручные `/run` и `/test` — только от вас
+- [x] Ручные `/run` и `/test` принимаются только от `ADMIN_CHAT_ID`
+
+## Получить топ вручную через Telegram
+
+После того, как изменения влиты в `main`, обновить код на VPS:
+
+```bash
+APP=/home/github-digest/github-weekly-digest
+runuser -u github-digest -- git -C "$APP" pull --ff-only
+systemctl restart github-digest
+systemctl status github-digest --no-pager -n 3
+```
+
+В личном чате с ботом или в группе отправьте `/top` (в группе можно использовать `/top@имя_бота`). Бот обновит срез GitHub и пришлёт топ-12 в этот чат. Команда доступна всем участникам, но действует общий лимит: **один запрос в час на весь бот**, независимо от чата. При превышении бот сообщит, через сколько можно повторить.
+
+Если база уже содержит срез за предыдущий день, список появится сразу. При первом запуске на пустой базе бот ответит, что данных пока недостаточно: оставьте сервис работать сутки и запросите `/top` снова после следующего среза.
