@@ -1,5 +1,5 @@
 [Unit]
-Description=GitHub weekly digest Telegram bot
+Description=GitHub popularity digest Telegram bot
 After=network-online.target
 Wants=network-online.target
 

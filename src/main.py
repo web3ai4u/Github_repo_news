@@ -1,7 +1,7 @@
 """Точка входа.
 
 Режимы:
-  listen   - демон: long polling команд + планировщик (срезы ежедневно, выпуск по вс)
+  listen   - демон: long polling команд + ежедневный сбор и публикация
   snapshot - один срез звёзд и выход
   test     - тестовый дайджест только администратору (не помечается как отправленный)
   publish  - полный выпуск в группы немедленно
@@ -16,9 +16,8 @@ import sys
 import time
 
 from .config import Config, ConfigError, load_config
-from .digest import (build_downloads_post, build_practical_post, build_prompt,
-                     collect_snapshot, compute_downloads_top, compute_practical_top,
-                     fallback_comment, period_note_for, trim_sentences)
+from .digest import (build_popularity_post, build_prompt, collect_snapshot,
+                     compute_popularity_top, fallback_comment, trim_sentences)
 from .github_client import GitHubClient
 from .llm_client import LLMClient
 from .scheduler import governing_publish_date, next_publish_dt, next_snapshot_dt, now_msk
@@ -29,6 +28,7 @@ log = logging.getLogger("main")
 
 HELP_TEXT = (
     "Команды бота:\n"
+    "/top - получить топ-12 за сутки (не чаще раза в час для всего бота)\n"
     "/test - тестовый дайджест только вам в личку\n"
     "/run - опубликовать дайджест в группы немедленно\n"
     "/snapshot - обновить срез звёзд сейчас\n"
@@ -48,7 +48,7 @@ def setup_logging(level: str) -> None:
 def run_pipeline(cfg: Config, storage: Storage, gh: GitHubClient, llm: LLMClient | None,
                  tg: TelegramClient | None, chat_ids: list, record: bool,
                  prefix: str, pool_limit: int | None) -> str:
-    """Полный цикл выпуска: срез -> два топа -> комментарии -> отправка -> отметки."""
+    """Полный цикл выпуска: срез -> трендовый топ -> комментарии -> отправка."""
     today = now_msk().date()
     today_iso = today.isoformat()
     if storage.state_get("last_snapshot_date") != today_iso:
@@ -56,13 +56,12 @@ def run_pipeline(cfg: Config, storage: Storage, gh: GitHubClient, llm: LLMClient
         storage.state_set("last_snapshot_date", today_iso)
         log.info("Срез перед выпуском: %s репозиториев", count)
 
-    top_practical = compute_practical_top(storage, cfg, today)
-    top_downloads = compute_downloads_top(gh, storage, cfg, pool_limit=pool_limit)
+    top = compute_popularity_top(storage, cfg, today)
 
     comments: dict = {}
     readme_cache: dict = {}
 
-    def comment_for(meta: dict, delta: int) -> str:
+    def comment_for(meta: dict, stars_delta: int, forks_delta: int) -> str:
         full_name = meta["full_name"]
         if full_name in comments:
             return comments[full_name]
@@ -71,33 +70,35 @@ def run_pipeline(cfg: Config, storage: Storage, gh: GitHubClient, llm: LLMClient
         text = None
         if llm is not None and llm.available:
             raw = llm.complete(
-                build_prompt(meta, delta, readme_cache[full_name]),
+                build_prompt(meta, stars_delta, forks_delta, readme_cache[full_name]),
                 max_tokens=cfg.llm_max_tokens,
             )
             if raw:
                 text = trim_sentences(raw, 850)
         if not text:
-            text = fallback_comment(meta, delta)
+            text = fallback_comment(meta, stars_delta, forks_delta)
         comments[full_name] = text
         return text
 
-    if not top_practical and not top_downloads:
-        text = (prefix + "Дайджест не собран: подходящих репозиториев не нашлось.\n"
-                "Проверьте /status и убедитесь, что срезы собираются ежедневно.")
+    if not top:
+        text = (prefix + "Топ за последние 24 часа пока не собран: нет репозиториев "
+                "с двумя ежедневными срезами и приростом звёзд или форков.\n"
+                "Проверьте, что ежедневные срезы собираются; для нового запуска бота "
+                "понадобится накопить данные за сутки.")
         if tg:
             for chat_id in chat_ids:
                 tg.send_message(chat_id, text)
+        if record:
+            storage.state_set("last_publish_date",
+                              governing_publish_date(cfg.publish_hour).isoformat())
         storage.log_run("publish" if record else "test", "ok", "пусто")
         return text
 
-    post_lists = []
-    if top_practical:
-        note = period_note_for(top_practical)
-        texts = [comment_for(meta, delta) for meta, delta, _period in top_practical]
-        post_lists.append(build_practical_post(top_practical, texts, note))
-    if top_downloads:
-        texts = [comment_for(meta, 0) for meta, _downloads in top_downloads]
-        post_lists.append(build_downloads_post(top_downloads, texts))
+    texts = [
+        comment_for(meta, stars_delta, forks_delta)
+        for meta, stars_delta, forks_delta in top
+    ]
+    post_lists = [build_popularity_post(top, texts)]
 
     if tg:
         first = True
@@ -110,21 +111,16 @@ def run_pipeline(cfg: Config, storage: Storage, gh: GitHubClient, llm: LLMClient
                     time.sleep(0.8)
 
     if record:
-        for meta, _delta, _period in top_practical:
-            storage.mark_sent("practical", meta["full_name"], today_iso,
+        for meta, _stars_delta, _forks_delta in top:
+            storage.mark_sent("popularity", meta["full_name"], today_iso,
                               stars=int(meta["stars"]))
-        for meta, downloads in top_downloads:
-            storage.mark_sent("downloads", meta["full_name"], today_iso,
-                              stars=int(meta["stars"]), downloads=int(downloads))
-        if top_practical or top_downloads:
-            storage.state_set("last_publish_date",
-                              governing_publish_date(cfg.publish_hour).isoformat())
+        storage.state_set("last_publish_date",
+                          governing_publish_date(cfg.publish_hour).isoformat())
 
     storage.log_run("publish" if record else "test", "ok",
-                    f"practical={len(top_practical)} downloads={len(top_downloads)} "
+                    f"popularity={len(top)} "
                     f"chats={len(chat_ids)}")
-    return (f"Готово.\nПрактический топ: {len(top_practical)} репозиториев.\n"
-            f"Топ по скачиваниям: {len(top_downloads)} репозиториев.\n"
+    return (f"Готово.\nТоп популярных за сутки: {len(top)} репозиториев.\n"
             f"Получателей: {len(chat_ids)}.")
 
 
@@ -152,11 +148,11 @@ def status_text(cfg: Config, storage: Storage) -> str:
         "Состояние бота:",
         f"Следующая публикация: {next_publish_dt(cfg.publish_hour).strftime('%d.%m.%Y %H:%M МСК')}",
         f"Следующий срез звёзд: {next_snapshot_dt(cfg.snapshot_hour).strftime('%d.%m.%Y %H:%M МСК')}",
-        f"Текущий недельный слот: {governing_publish_date(cfg.publish_hour).isoformat()}",
+        f"Последний слот публикации: {governing_publish_date(cfg.publish_hour).isoformat()}",
         f"Последняя публикация: {last_publish}",
         f"Последний срез: {last_snapshot}",
         f"Репозиториев в пуле: {stats['pool']}",
-        f"Отправлено (практика/скачивания): {stats['sent_practical']} / {stats['sent_downloads']}",
+        f"Отправлено в топ популярности: {stats['sent_popularity']}",
         f"LLM: {llm_note}",
         f"GitHub token: {gh_note}",
         f"Групп в списке: {len(cfg.group_chat_ids)}",
@@ -189,15 +185,15 @@ class Daemon:
             self.storage.log_run("snapshot", "error", str(exc)[:300])
             return 0
 
-    def run_weekly(self) -> None:
+    def run_daily(self) -> None:
         try:
             run_publish(self.cfg, self.storage, self.gh, self.llm, self.tg)
         except Exception as exc:
-            log.exception("Еженедельная публикация не удалась: %s", exc)
+            log.exception("Ежедневная публикация не удалась: %s", exc)
             self.storage.log_run("publish", "error", str(exc)[:300])
             try:
                 self.tg.send_message(self.cfg.admin_chat_id,
-                                     f"Ошибка еженедельной публикации: {exc}")
+                                     f"Ошибка ежедневной публикации: {exc}")
             except TelegramError:
                 log.exception("Не удалось сообщить администратору об ошибке")
 
@@ -211,8 +207,8 @@ class Daemon:
         governing = governing_publish_date(self.cfg.publish_hour)
         last = self.storage.state_get("last_publish_date")
         if last and governing.isoformat() > last:
-            log.info("Плановый еженедельный выпуск (слот %s)", governing)
-            self.run_weekly()
+            log.info("Плановая ежедневная публикация (слот %s)", governing)
+            self.run_daily()
 
     # --- команды ---
 
@@ -235,11 +231,57 @@ class Daemon:
             return "Неизвестная команда.\n" + HELP_TEXT
         return ""
 
+    def handle_top_request(self, chat_id: int) -> None:
+        retry_after = self.storage.claim_cooldown("top_request_last_at", 3600)
+        if retry_after:
+            minutes = (retry_after + 59) // 60
+            self.tg.send_message(
+                chat_id,
+                f"Топ уже запрашивали недавно. Попробуйте снова примерно через {minutes} мин.",
+            )
+            return
+
+        today = now_msk().date()
+        count = collect_snapshot(self.gh, self.storage, self.cfg, today)
+        self.storage.state_set("last_snapshot_date", today.isoformat())
+        self.storage.log_run("top_request", "ok", f"repos={count} chat={chat_id}")
+        top = compute_popularity_top(self.storage, self.cfg, today)
+        if not top:
+            self.tg.send_message(
+                chat_id,
+                "Пока нет топа за последние 24 часа: нужны два ежедневных среза "
+                "с приростом звёзд или форков. Попробуйте завтра.",
+            )
+            return
+
+        comments = [
+            fallback_comment(meta, stars_delta, forks_delta)
+            for meta, stars_delta, forks_delta in top
+        ]
+        chunks = build_popularity_post(top, comments)
+        self.tg.send_chunks([chat_id], chunks)
+
     def handle_update(self, update: dict) -> None:
         self.offset = int(update.get("update_id", 0)) + 1
         message = update.get("message") or {}
         text = (message.get("text") or "").strip()
+        command = text.split()[0].split("@")[0].lower() if text else ""
+        chat_id = int((message.get("chat") or {}).get("id") or 0)
         sender_id = int((message.get("from") or {}).get("id") or 0)
+        if command == "/top" and chat_id:
+            try:
+                self.handle_top_request(chat_id)
+            except Exception as exc:
+                log.exception("Запрос /top не выполнен")
+                self.storage.log_run("top_request", "error", str(exc)[:300])
+                try:
+                    self.tg.send_message(
+                        chat_id,
+                        "Не удалось обновить топ. Ошибка записана в журнал; попробуйте позже.",
+                    )
+                except TelegramError:
+                    log.exception("Не удалось сообщить об ошибке запроса /top")
+            return
         if not text or sender_id != self.cfg.admin_chat_id:
             return
         try:
@@ -266,16 +308,18 @@ class Daemon:
 
     def run(self) -> None:
         cfg = self.cfg
-        log.info("Демон запущен: выпуск по вс %02d:00 МСК, срезы ежедневно в %02d:00 МСК",
+        log.info("Демон запущен: ежедневный выпуск в %02d:00 МСК, срезы ежедневно в %02d:00 МСК",
                  cfg.publish_hour, cfg.snapshot_hour)
         governing = governing_publish_date(cfg.publish_hour)
         last = self.storage.state_get("last_publish_date")
         if not last and cfg.publish_on_start:
             log.info("PUBLISH_ON_START=1: публикую первый выпуск сразу")
-            self.run_weekly()
+            self.run_daily()
+        elif not last:
+            self.storage.state_set("last_publish_date", governing.isoformat())
         elif last and governing.isoformat() > last:
-            log.info("Пропущенный еженедельный запуск, выполняю догоняющий выпуск")
-            self.run_weekly()
+            log.info("Пропущенная публикация, выполняю догоняющий выпуск")
+            self.run_daily()
         errors = 0
         while True:
             try:
@@ -293,7 +337,7 @@ class Daemon:
 
 def main(argv: list | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Еженедельный GitHub-дайджест для Telegram-каналов")
+        description="Топ популярных GitHub-репозиториев для Telegram-каналов")
     parser.add_argument("mode", choices=["listen", "snapshot", "test", "publish",
                                          "dryrun", "status"],
                         help="режим запуска")
@@ -328,16 +372,11 @@ def main(argv: list | None = None) -> int:
         if storage.state_get("last_snapshot_date") != today.isoformat():
             collect_snapshot(gh, storage, cfg, today)
             storage.state_set("last_snapshot_date", today.isoformat())
-        top_practical = compute_practical_top(storage, cfg, today)
-        top_downloads = compute_downloads_top(gh, storage, cfg,
-                                              pool_limit=min(cfg.download_pool_size, 30))
-        texts_practical = [fallback_comment(meta, delta) for meta, delta, _p in top_practical]
-        texts_downloads = [fallback_comment(meta, 0) for meta, _d in top_downloads]
-        chunks = (build_practical_post(top_practical, texts_practical,
-                                       period_note_for(top_practical))
-                  + build_downloads_post(top_downloads, texts_downloads))
-        print(f"Практический топ: {len(top_practical)} позиций, "
-              f"топ по скачиваниям: {len(top_downloads)} позиций, сообщений: {len(chunks)}")
+        top = compute_popularity_top(storage, cfg, today)
+        comments = [fallback_comment(meta, stars_delta, forks_delta)
+                    for meta, stars_delta, forks_delta in top]
+        chunks = build_popularity_post(top, comments) if top else []
+        print(f"Топ популярности: {len(top)} позиций, сообщений: {len(chunks)}")
         for number, chunk in enumerate(chunks, start=1):
             print(f"----- сообщение {number} ({len(chunk)} символов) -----")
             print(chunk)

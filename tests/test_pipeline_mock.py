@@ -7,17 +7,20 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import Config
+from src import main as main_module
 from src.main import run_pipeline
-from src.scheduler import now_msk
+from src import scheduler as scheduler_module
 from src.storage import Storage
 
 TODAY = "2026-11-08"
-BASE = "2026-11-01"
+BASE = "2026-11-07"
 
 SEARCH_RESULTS = [
     # страница 1 запроса "базовый пул"
@@ -96,31 +99,33 @@ def main() -> int:
         cfg = make_cfg(tmp / "bot.db")
         storage = Storage(cfg.db_path)
         gh = FakeGitHub()
+        test_now = lambda: datetime.fromisoformat(
+            "2026-11-08T10:00:00+03:00"
+        ).astimezone(ZoneInfo("Europe/Moscow"))
+        main_module.now_msk = test_now
+        scheduler_module.now_msk = test_now
+        seed_history(storage)
 
         summary = run_pipeline(cfg, storage, gh, llm=None, tg=None,
                                chat_ids=[cfg.admin_chat_id], record=True,
                                prefix="", pool_limit=10)
         print(summary)
-        assert "Практический топ: 2" in summary, "в топ должны попасть alpha и beta"
-        assert "Топ по скачиваниям: 2" in summary
+        assert "Топ популярных за сутки: 2" in summary, "в топ должны попасть alpha и beta"
         assert "noise" not in summary, "awesome-list не должен проходить фильтр"
 
-        sent_p = storage.sent_full_names("practical")
-        sent_d = storage.sent_full_names("downloads")
-        assert sent_p == {"owner/alpha", "owner/beta"}, sent_p
-        assert sent_d == {"owner/alpha", "owner/beta"}, sent_d
-        last_publish = storage.state_get("last_publish_date")
-        assert last_publish == BASE, f"слот недели = {BASE}, получено {last_publish}"
-        assert storage.state_get("last_snapshot_date") == now_msk().date().isoformat()
+        sent = storage.sent_full_names("popularity")
+        assert sent == {"owner/alpha", "owner/beta"}, sent
+        assert storage.state_get("last_publish_date") == TODAY
+        assert storage.state_get("last_snapshot_date") == TODAY
 
-        # повторный выпуск: оба топа пусты, так как все кандидаты уже отправлены
+        # Повторный запуск в течение суток сохраняет прежний рейтинг, не обнуляя рост.
         summary2 = run_pipeline(cfg, storage, gh, llm=None, tg=None,
                                 chat_ids=[cfg.admin_chat_id], record=True,
                                 prefix="", pool_limit=10)
         print(summary2)
-        assert "не нашлось" in summary2, "повтор должен быть пустым (антиповторы)"
+        assert "Топ популярных за сутки: 2" in summary2
         stats = storage.stats()
-        assert stats["sent_practical"] == 2 and stats["sent_downloads"] == 2
+        assert stats["sent_popularity"] == 2
         storage.close()
     print("\nПайплайн работает корректно: отбор, ранжирование, отметки, антиповторы.")
     return 0

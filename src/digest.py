@@ -17,9 +17,7 @@ from .storage import Storage
 
 log = logging.getLogger("digest")
 
-WEEK_DELTA_DAYS = 7          # целевой период прироста звёзд
-BASELINE_TOLERANCE_DAYS = 2  # допустимое отклонение базовой даты от целевой
-BASELINE_MAX_AGE_DAYS = 10   # максимальный возраст запасной базовой точки
+DAY_DELTA_DAYS = 1  # сравниваем одинаковые ежедневные срезы за последние 24 часа
 
 PRACTICAL_TOPICS = frozenset({
     "ai", "llm", "llms", "agent", "agents", "automation", "developer-tools",
@@ -117,67 +115,38 @@ def collect_snapshot(gh: GitHubClient, storage: Storage, cfg: Config, today: dat
     return len(rows)
 
 
-def _baseline(storage: Storage, full_name: str, today: date):
-    """Базовая точка для дельты: (дата, звёзды) или None."""
-    base_dates = []
-    for raw in storage.snapshot_dates(full_name):
-        try:
-            parsed = date.fromisoformat(raw)
-        except ValueError:
-            continue
-        base_dates.append(parsed)
-    if not base_dates:
-        return None
-    target = today - timedelta(days=WEEK_DELTA_DAYS)
-    near = [(abs((d - target).days), d) for d in base_dates
-            if abs((d - target).days) <= BASELINE_TOLERANCE_DAYS]
-    if near:
-        near.sort()
-        base = near[0][1]
-    else:
-        older = [d for d in base_dates
-                 if 1 <= (today - d).days <= BASELINE_MAX_AGE_DAYS]
-        if not older:
-            return None
-        base = min(older)
-    stars = storage.stars_on(full_name, base.isoformat())
-    if stars is None:
-        return None
-    return base, stars
-
-
-def compute_practical_top(storage: Storage, cfg: Config, today: date) -> list:
-    """Практический топ: [(meta, delta, period_days)] по убыванию прироста звёзд.
-
-    Уже отправленные репозитории исключаются. Если дельту посчитать не по чему
-    (первая неделя), добираем позициями с максимальным числом звёзд.
-    """
-    sent = storage.sent_full_names("practical")
-    ranked: list = []
-    no_delta: list = []
+def compute_popularity_top(storage: Storage, cfg: Config, today: date) -> list:
+    """Репозитории с наибольшим суточным ростом: (meta, stars_delta, forks_delta)."""
+    baseline_date = (today - timedelta(days=DAY_DELTA_DAYS)).isoformat()
+    current_date = today.isoformat()
+    candidates: list = []
     for meta in storage.latest_meta():
         full_name = meta["full_name"]
-        if full_name in sent or not is_practical(meta, cfg.require_license):
+        if (meta["captured_on"] != current_date
+                or not is_practical(meta, require_license=False)):
             continue
-        base = _baseline(storage, full_name, today)
-        if base is None:
-            no_delta.append(meta)
+        base_stars = storage.stars_on(full_name, baseline_date)
+        base_forks = storage.forks_on(full_name, baseline_date)
+        if base_stars is None or base_forks is None:
             continue
-        base_date, base_stars = base
-        delta = int(meta["stars"]) - int(base_stars)
-        if delta <= 0:
+        stars_delta = max(int(meta["stars"]) - base_stars, 0)
+        forks_delta = max(int(meta["forks"]) - base_forks, 0)
+        if stars_delta == 0 and forks_delta == 0:
             continue
-        period = max((today - base_date).days, 1)
-        ranked.append((meta, delta, period))
-    ranked.sort(key=lambda entry: entry[1], reverse=True)
-    top = ranked[:cfg.top_limit]
-    if len(top) < cfg.top_limit:
-        no_delta.sort(key=lambda m: int(m["stars"]), reverse=True)
-        for meta in no_delta:
-            if len(top) >= cfg.top_limit:
-                break
-            top.append((meta, 0, 0))
-    return top
+        candidates.append((meta, stars_delta, forks_delta))
+
+    max_stars = max((row[1] for row in candidates), default=0)
+    max_forks = max((row[2] for row in candidates), default=0)
+    candidates.sort(
+        key=lambda row: (
+            (row[1] / max_stars if max_stars else 0)
+            + (row[2] / max_forks if max_forks else 0),
+            row[1],
+            row[2],
+        ),
+        reverse=True,
+    )
+    return candidates[:12]
 
 
 def compute_downloads_top(gh: GitHubClient, storage: Storage, cfg: Config,
@@ -206,43 +175,47 @@ def compute_downloads_top(gh: GitHubClient, storage: Storage, cfg: Config,
     return scored[:cfg.top_limit]
 
 
-def build_prompt(meta: dict, delta: int, readme: str) -> str:
+def build_prompt(meta: dict, stars_delta: int, forks_delta: int, readme: str) -> str:
     """Промпт для LLM: абзац 4-6 предложений на простом русском."""
     topics = ", ".join(meta_topics(meta)) or "нет"
     created = (meta.get("created_at") or "")[:10]
     license_spdx = (meta.get("license_spdx") or "нет")[:20]
-    delta_line = f"Прирост звёзд за последние 7 дней: +{delta}." if delta > 0 else ""
     return (
-        "Ты редактор технологического дайджеста для предпринимателей и разработчиков.\n\n"
+        "Ты редактор технологического дайджеста для обычных пользователей.\n\n"
         "Данные репозитория GitHub:\n"
         f"Название: {meta['full_name']}\n"
         f"Описание: {meta.get('description') or 'нет'}\n"
         f"Язык: {meta.get('language') or 'не указан'}\n"
         f"Темы: {topics}\n"
-        f"Звёзды: {meta.get('stars')}  Форки: {meta.get('forks')}  "
+        f"Звёзды: {meta.get('stars')} (+{stars_delta} за сутки)  "
+        f"Форки: {meta.get('forks')} (+{forks_delta} за сутки)  "
         f"Создан: {created}  Лицензия: {license_spdx}\n"
-        f"{delta_line}\n"
         "Фрагмент README:\n"
         f"{(readme or 'нет')[:3000]}\n\n"
-        "Напиши один абзац на простом русском языке: 4-6 предложений, суммарно до 750 символов.\n"
-        "Структура: 1) что это и какую практическую задачу решает; "
-        "2) чем выделяется и насколько зрелый проект; 3) кому полезно и с чего начать.\n"
+        "Напиши на простом русском языке 4-6 коротких предложений (до 750 символов): "
+        "что это за проект, почему он попал в топ (укажи рост звёзд и/или форков за сутки), "
+        "кому он пригодится и конкретный простой способ применить его на практике.\n"
         "Правила: без воды и восторженных оценок; не выдумывай функции, которых нет "
-        "в данных; не используй markdown-разметку, эмодзи и списки; "
-        "пиши как человек, а не как реклама."
+        "в данных; если README не объясняет установку или запуск, не придумывай команды; "
+        "не используй markdown-разметку, эмодзи и списки."
     )
 
 
-def fallback_comment(meta: dict, delta: int) -> str:
+def fallback_comment(meta: dict, stars_delta: int, forks_delta: int) -> str:
     """Шаблонный текст, если LLM недоступен (лимит 429, сеть, нет ключа)."""
     parts = []
     desc = (meta.get("description") or "").strip() or "Описание не указано."
     parts.append(desc if desc.endswith((".", "!", "?")) else desc + ".")
     if meta.get("language"):
         parts.append(f"Реализация на {meta['language']}.")
-    if delta > 0:
-        parts.append(f"За последние 7 дней проект набрал +{delta} звёзд.")
-    parts.append("Подробности и документация - по ссылке на репозиторий.")
+    growth = []
+    if stars_delta:
+        growth.append(f"+{fmt_int(stars_delta)} звёзд")
+    if forks_delta:
+        growth.append(f"+{fmt_int(forks_delta)} форков")
+    parts.append("За сутки: " + ", ".join(growth) + ".")
+    parts.append("На практике: начните с примера из README на тестовой задаче; "
+                 "перед внедрением проверьте требования и лицензию.")
     return " ".join(parts)[:800]
 
 
@@ -262,33 +235,21 @@ def fmt_int(value: int) -> str:
     return f"{int(value):,}".replace(",", " ")
 
 
-def _plural_days(n: int) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return f"{n} день"
-    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
-        return f"{n} дня"
-    return f"{n} дней"
-
-
-def period_note_for(top: list) -> str:
-    """Формулировка периода для шапки по фактическим базовым точкам."""
-    periods = [p for _meta, _delta, p in top if p > 0]
-    if not periods:
-        return f"{WEEK_DELTA_DAYS} дней"
-    most_common = max(set(periods), key=periods.count)
-    return _plural_days(most_common)
-
-
 def _repo_link(meta: dict) -> str:
     url = html.escape(str(meta.get("html_url") or ""), quote=True)
     name = html.escape(str(meta.get("full_name") or ""))
     return f'<a href="{url}">{name}</a>'
 
 
-def render_practical_entry(pos: int, meta: dict, delta: int, comment: str) -> str:
+def render_popularity_entry(pos: int, meta: dict, stars_delta: int,
+                            forks_delta: int, comment: str) -> str:
     head = f"<b>{pos}. {_repo_link(meta)}</b>"
-    if delta > 0:
-        head += f"  <code>+{fmt_int(delta)} звёзд за неделю</code>"
+    growth = []
+    if stars_delta:
+        growth.append(f"+{fmt_int(stars_delta)} звёзд")
+    if forks_delta:
+        growth.append(f"+{fmt_int(forks_delta)} форков")
+    head += f"  <code>{' · '.join(growth)} за 24 ч</code>"
     tail = []
     if meta.get("language"):
         tail.append(html.escape(str(meta["language"])))
@@ -334,17 +295,20 @@ def split_chunks(title: str, entries: list, footer: str, max_len: int = 3900) ->
     return result
 
 
-def build_practical_post(top: list, comments: list, note: str) -> list:
+def build_popularity_post(top: list, comments: list) -> list:
     title = (
-        "🛠 <b>Практический топ-10 GitHub - итоги недели</b>\n"
-        f"Отбор: прирост звёзд за последние {note}. Пул: активные проекты с практическим "
-        "профилем - есть описание, лицензия и рабочие темы. Повторы прошлых выпусков исключены."
+        "🔥 <b>Топ-12 набирающих популярность репозиториев GitHub за 24 часа</b>\n"
+        "Рейтинг учитывает прирост звёзд и форков за сутки. Просмотры и клоны "
+        "не участвуют: GitHub открывает эти данные только владельцам/пользователям "
+        "с правом записи, а бот не может получить их для произвольных публичных проектов. "
+        "В описании — причина попадания в топ и практическая идея использования."
     )
     entries = [
-        render_practical_entry(pos, meta, delta, comment)
-        for pos, ((meta, delta, _period), comment) in enumerate(zip(top, comments), start=1)
+        render_popularity_entry(pos, meta, stars_delta, forks_delta, comment)
+        for pos, ((meta, stars_delta, forks_delta), comment)
+        in enumerate(zip(top, comments), start=1)
     ]
-    return split_chunks(title, entries, "Комментарии сгенерированы ИИ и могут требовать проверки.")
+    return split_chunks(title, entries, "Показатели звёзд и форков сравниваются по ежедневным срезам GitHub.")
 
 
 def build_downloads_post(top: list, comments: list) -> list:

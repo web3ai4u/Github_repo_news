@@ -13,8 +13,9 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.config import Config
-from src.digest import (build_practical_post, compute_practical_top, fmt_int,
-                        is_practical, period_note_for, split_chunks, trim_sentences)
+from src.digest import (build_popularity_post, compute_popularity_top, fmt_int,
+                        is_practical, split_chunks, trim_sentences)
+from src.main import Daemon
 from src.scheduler import governing_publish_date, next_publish_dt
 from src.storage import Storage
 
@@ -94,6 +95,12 @@ def test_storage(tmp: Path) -> None:
           storage.sent_full_names("practical") == {"owner/alpha"})
     storage.state_set("last_publish_date", day8)
     check("storage: state roundtrip", storage.state_get("last_publish_date") == day8)
+    check("cooldown: первый запрос разрешён",
+          storage.claim_cooldown("top_request_last_at", 3600, now=1000) == 0)
+    check("cooldown: повтор до часа отклонён",
+          storage.claim_cooldown("top_request_last_at", 3600, now=4599) == 1)
+    check("cooldown: запрос через час разрешён",
+          storage.claim_cooldown("top_request_last_at", 3600, now=4600) == 0)
     stats = storage.stats()
     check("storage: stats", stats["pool"] == 2 and stats["sent_practical"] == 1)
     storage.close()
@@ -124,40 +131,40 @@ def test_is_practical() -> None:
 def test_ranking(tmp: Path) -> None:
     cfg = make_cfg(tmp / "rank.db")
     storage = Storage(cfg.db_path)
-    base_day = date(2026, 11, 1).isoformat()
+    base_day = date(2026, 11, 7).isoformat()
     today = date(2026, 11, 8)
-    # дельта: alpha +500, beta +1000, gamma +10 (дельта меньше порога не срезается - ранжируем)
+    # Суточная динамика: alpha +500/+10, beta +1000/+90, gamma +10/+20.
     storage.save_snapshot_rows([
-        make_row("owner/alpha", base_day, 1000),
-        make_row("owner/beta", base_day, 200),
-        make_row("owner/gamma", base_day, 900),
-        make_row("owner/alpha", today.isoformat(), 1500),
-        make_row("owner/beta", today.isoformat(), 1200),
-        make_row("owner/gamma", today.isoformat(), 910),
+        make_row("owner/alpha", base_day, 1000, forks=10),
+        make_row("owner/beta", base_day, 200, forks=10),
+        make_row("owner/gamma", base_day, 900, forks=10),
+        make_row("owner/stale", "2026-11-06", 100, forks=1),
+        make_row("owner/stale", base_day, 1000, forks=100),
+        make_row("owner/alpha", today.isoformat(), 1500, forks=20),
+        make_row("owner/beta", today.isoformat(), 1200, forks=100),
+        make_row("owner/gamma", today.isoformat(), 910, forks=30),
     ])
     storage.mark_sent("practical", "owner/gamma", base_day)
-    top = compute_practical_top(storage, cfg, today)
-    check("ранжирование: отправленное исключено",
-          all(m["full_name"] != "owner/gamma" for m, _d, _p in top))
-    check("ранжирование: сортировка по дельте",
-          [m["full_name"] for m, _d, _p in top][:2] == ["owner/beta", "owner/alpha"])
-    beta_delta = next(d for m, d, _p in top if m["full_name"] == "owner/beta")
-    check("ранжирование: дельта beta = 1000", beta_delta == 1000)
-    period = next(p for m, _d, p in top if m["full_name"] == "owner/beta")
-    check("ранжирование: период = 7 дней", period == 7)
-    check("шапка: период формулируется", period_note_for(top) == "7 дней")
+    top = compute_popularity_top(storage, cfg, today)
+    check("ранжирование: повторно популярный репозиторий не исключается",
+          any(m["full_name"] == "owner/gamma" for m, _s, _f in top))
+    check("ранжирование: устаревшие срезы не выдаются за прирост за сутки",
+          all(m["full_name"] != "owner/stale" for m, _s, _f in top))
+    check("ранжирование: учитываются обе метрики",
+          [m["full_name"] for m, _s, _f in top][:2] == ["owner/beta", "owner/alpha"])
+    beta_deltas = next((s, f) for m, s, f in top if m["full_name"] == "owner/beta")
+    check("ранжирование: суточный прирост beta по звёздам и форкам",
+          beta_deltas == (1000, 90))
     storage.close()
 
-    # добор без дельты (первая неделя): только сегодняшний срез
+    # Без предыдущего суточного среза нельзя утверждать, что репозиторий набрал популярность.
     storage2 = Storage(tmp / "rank2.db")
     storage2.save_snapshot_rows([
         make_row("owner/one", today.isoformat(), 3000),
         make_row("owner/two", today.isoformat(), 2000),
     ])
-    top2 = compute_practical_top(storage2, cfg, today)
-    check("первая неделя: добор по звёздам",
-          [m["full_name"] for m, d, _p in top2] == ["owner/one", "owner/two"]
-          and all(d == 0 for _m, d, _p in top2))
+    top2 = compute_popularity_top(storage2, cfg, today)
+    check("нет суточной истории: неподтверждённые кандидаты не попадают в топ", not top2)
     storage2.close()
 
 
@@ -183,33 +190,46 @@ def test_chunks_and_format() -> None:
     check("разбивка: все записи на месте", all(f"запись {i} " in joined for i in range(1, 12)))
 
     meta = make_row("owner/demo", "2026-11-08", 5000)
-    post = build_practical_post([(meta, 320, 7)], ["Текст анализа."], "7 дней")
+    post = build_popularity_post([(meta, 320, 12)], ["Текст анализа."])
     check("пост: собирается из одной записи", len(post) == 1 and "owner/demo" in post[0])
-    check("пост: ссылка и звёзды в записи",
-          'href="https://github.com/owner/demo"' in post[0] and "5 000 звёзд" in post[0])
+    check("пост: ссылка и суточный рост метрик",
+          'href="https://github.com/owner/demo"' in post[0]
+          and "5 000 звёзд" in post[0] and "+320 звёзд" in post[0]
+          and "+12 форков" in post[0])
 
 
 def test_scheduler() -> None:
-    tue = datetime(2026, 11, 3, 15, 0, tzinfo=TZ)      # вторник
-    sun_morning = datetime(2026, 11, 8, 8, 0, tzinfo=TZ)   # вс до 09:00
-    sun_after = datetime(2026, 11, 8, 10, 0, tzinfo=TZ)    # вс после 09:00
-    mon_early = datetime(2026, 11, 9, 0, 30, tzinfo=TZ)    # пн после полуночи
+    morning = datetime(2026, 11, 8, 8, 0, tzinfo=TZ)
+    after = datetime(2026, 11, 8, 10, 0, tzinfo=TZ)
+    next_day = datetime(2026, 11, 9, 0, 30, tzinfo=TZ)
 
-    nxt = next_publish_dt(9, now=tue)
-    check("планировщик: со вторника -> вс 09:00",
-          nxt.date() == date(2026, 11, 8) and nxt.hour == 9)
-    check("планировщик: вс 08:00 -> сегодня 09:00",
-          next_publish_dt(9, now=sun_morning).date() == date(2026, 11, 8))
-    check("планировщик: вс 10:00 -> следующее вс",
-          next_publish_dt(9, now=sun_after).date() == date(2026, 11, 15))
-    check("планировщик: слот вс 08:00 = прошлый вс",
-          governing_publish_date(9, now=sun_morning) == date(2026, 11, 1))
-    check("планировщик: слот вс 10:00 = сегодня",
-          governing_publish_date(9, now=sun_after) == date(2026, 11, 8))
-    check("планировщик: пн 00:30 -> слот вчера (вс)",
-          governing_publish_date(9, now=mon_early) == date(2026, 11, 8))
-    check("планировщик: пн 00:30 -> следующий вс 15 числа",
-          next_publish_dt(9, now=mon_early).date() == date(2026, 11, 15))
+    check("планировщик: выпуск каждый день в 09:00",
+          next_publish_dt(9, now=morning).date() == date(2026, 11, 8))
+    check("планировщик: после выпуска следующий слот завтра",
+          next_publish_dt(9, now=after).date() == date(2026, 11, 9))
+    check("планировщик: до слота дата последнего выпуска вчера",
+          governing_publish_date(9, now=morning) == date(2026, 11, 7))
+    check("планировщик: после слота дата последнего выпуска сегодня",
+          governing_publish_date(9, now=after) == date(2026, 11, 8))
+    check("планировщик: слот прошлого дня сохраняется после полуночи",
+          governing_publish_date(9, now=next_day) == date(2026, 11, 8))
+
+
+def test_top_command_route() -> None:
+    daemon = Daemon.__new__(Daemon)
+    daemon.offset = 0
+    requested_chats = []
+    daemon.handle_top_request = lambda chat_id: requested_chats.append(chat_id)
+    daemon.handle_update({
+        "update_id": 1,
+        "message": {
+            "text": "/top@sample_bot",
+            "from": {"id": 999},
+            "chat": {"id": -100123},
+        },
+    })
+    check("команда /top доступна пользователю в групповом чате",
+          requested_chats == [-100123])
 
 
 def main() -> int:
@@ -220,6 +240,7 @@ def main() -> int:
         test_ranking(tmp)
         test_chunks_and_format()
         test_scheduler()
+        test_top_command_route()
     print(f"\nВсе проверки пройдены: {PASSED}")
     return 0
 

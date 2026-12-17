@@ -1,6 +1,8 @@
 # Github_repo_news
 
-Weekly / daily **practical GitHub digest** for Telegram: snapshots, filters, ranking, optional LLM commentary.
+Daily **GitHub popularity digest** for Telegram: daily snapshots, 24-hour star/fork growth ranking, and optional Russian LLM commentary with practical usage ideas.
+
+The public GitHub API does not expose views or clone traffic for arbitrary repositories; those metrics require repository write access. The bot therefore ranks public repositories using measured daily growth in stars and forks and explains this limitation in each post.
 
 ## Связка с сайтом
 
@@ -21,8 +23,9 @@ Weekly / daily **practical GitHub digest** for Telegram: snapshots, filters, ran
 
 Кратко:
 
-- `snapshot` — срез звёзд
-- `publish` / `test` — выпуск дайджеста
-- `listen` — бот + планировщик
+- `snapshot` — ежедневный срез звёзд и форков
+- `publish` / `test` — выпуск топ-12 по росту за сутки
+- `listen` — бот + ежедневные срезы и публикации
+- `/top` в личном чате или группе — обновить данные и получить топ-12; общий cooldown один час на весь бот
 
-Секреты только в `.env` (см. `env (7).example`).
+Секреты только в `.env` (см. `.env.example`).

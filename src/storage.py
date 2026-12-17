@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import math
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -92,6 +94,13 @@ class Storage:
         ).fetchone()
         return int(row["stars"]) if row else None
 
+    def forks_on(self, full_name: str, captured_on: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT forks FROM snapshots WHERE full_name = ? AND captured_on = ?",
+            (full_name, captured_on),
+        ).fetchone()
+        return int(row["forks"]) if row else None
+
     def latest_meta(self) -> list[dict]:
         """Последние по дате записи по каждому репозиторию, отсортированы по звёздам."""
         rows = self.conn.execute(
@@ -133,6 +142,34 @@ class Storage:
         )
         self.conn.commit()
 
+    def claim_cooldown(self, key: str, interval_seconds: int,
+                       now: float | None = None) -> int:
+        """Атомарно резервирует cooldown; возвращает оставшиеся секунды, либо 0."""
+        now = time.time() if now is None else now
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT value FROM state WHERE key = ?", (key,)
+            ).fetchone()
+            if row:
+                try:
+                    last = float(row["value"])
+                except ValueError as exc:
+                    raise ValueError(f"Некорректное значение cooldown для {key}") from exc
+                remaining = interval_seconds - (now - last)
+                if remaining > 0:
+                    self.conn.rollback()
+                    return math.ceil(remaining)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                (key, str(now)),
+            )
+            self.conn.commit()
+            return 0
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def log_run(self, kind: str, status: str, detail: str = "") -> None:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.conn.execute(
@@ -151,4 +188,9 @@ class Storage:
         sent_downloads = self.conn.execute(
             "SELECT COUNT(*) AS n FROM sent_repos WHERE category = 'downloads'"
         ).fetchone()["n"]
-        return {"pool": int(pool), "sent_practical": int(sent_practical), "sent_downloads": int(sent_downloads)}
+        sent_popularity = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM sent_repos WHERE category = 'popularity'"
+        ).fetchone()["n"]
+        return {"pool": int(pool), "sent_practical": int(sent_practical),
+                "sent_downloads": int(sent_downloads),
+                "sent_popularity": int(sent_popularity)}
